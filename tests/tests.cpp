@@ -1,6 +1,6 @@
 // 1) C++ and Rust guards agree  2) guard output is always safe
 // 3) observer recovers a known force  4) policy and estimator do not allocate memory
-// 5) the C++ policy gives the same actions as Brax
+// 5) the C++ policy gives the same actions as Brax  6) push reactions go the right way
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +8,7 @@
 #include <new>
 #include <random>
 #include <vector>
+#include "g1rt/compliance.h"
 #include "g1rt/guard.h"
 #include "g1rt/observer.h"
 #include "g1rt/policy.h"
@@ -113,9 +114,34 @@ static int test_policy(const std::string& name) {
   return 0;
 }
 
+static int test_push_reactions() {
+  const double kp[4] = {75, 75, 75, 75}, tau[4] = {7.5, -7.5, 0, 0};
+  g1rt::ArmCompliance soft(2.0, 0.002), quiet(2.0, 0.002);
+  double target[4], still[4];
+  for (int k = 0; k < 1000; ++k) {
+    for (int i = 0; i < 4; ++i) target[i] = still[i] = 0;
+    soft.apply(tau, kp, 20.0, target);
+    quiet.apply(tau, kp, 3.0, still);  // below 4 N: must not move
+  }
+  CHECK(std::fabs(target[0] - 0.2) < 1e-6 && std::fabs(target[1] + 0.2) < 1e-6 && target[2] == 0);
+  CHECK(still[0] == 0 && still[1] == 0);
+
+  const double level[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, push[3] = {10, 0, 0}, huge[3] = {500, 500, 0};
+  const float wanted[2] = {0.5f, 0};
+  float out[2];
+  g1rt::StepAgainstPush step(0.04, 0.002);
+  for (int k = 0; k < 1000; ++k) step.update(push, level);
+  step.command(wanted, out);
+  CHECK(std::fabs(out[0] - 0.1f) < 1e-4f && out[1] == 0);  // pushed forward -> walks slower
+  for (int k = 0; k < 1000; ++k) step.update(huge, level);
+  step.command(wanted, out);
+  CHECK(out[0] == -1.0f && out[1] == -0.5f);  // stays inside the trained range
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) { std::puts("usage: g1_tests <model.mjb> [policy_without_extension ...]"); return 2; }
-  if (test_parity_and_safety()) return 1;
+  if (test_parity_and_safety() || test_push_reactions()) return 1;
   if (test_observer(argv[1])) return 1;
   for (int i = 2; i < argc; ++i) if (test_policy(argv[i])) return 1;
   std::puts("all tests passed");

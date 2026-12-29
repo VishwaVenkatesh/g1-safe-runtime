@@ -1,9 +1,10 @@
 # g1-safe-runtime
 
-Runs a trained walking policy for the Unitree G1 in C++, with two layers around it:
+Runs a trained walking policy for the Unitree G1 in C++, with three layers around it:
 
 - **Safety guard:** checks every joint command before it reaches the motors. Written in C++ and Rust behind one C interface.
 - **Force estimate:** works out how hard something pushes on the hand from joint torques, with no force sensor.
+- **Push reaction:** uses that estimate to let the arm give way and to walk against the push.
 
 ![Same command spikes, without and with the guard](docs/guard.gif)
 
@@ -77,7 +78,24 @@ The guard's speed limit (20 rad/s) was tuned on the wave policy with different s
 | mismatch | 20 N | 1.5 N | 2 deg | 30/30 | 28 ms | 0/30 | 14/30 |
 | mismatch | 30 N | 2.5 N | 2 deg | 30/30 | 18 ms | 0/30 | 22/30 |
 
-Pushes of 20 N and more often make the robot fall. The estimate is not yet fed back to the controller.
+Pushes of 20 N and more often make the robot fall.
+
+### Push reaction: 1 s push on the right hand while walking
+
+The policy itself is unchanged. `arm gives way` lowers the effective stiffness of four arm joints to a third. `step` changes the walking command by 0.04 m/s per newton, against the push. The guard is on in every run. 200 random pushes per cell; the settings were tuned on the wave policy with different seeds.
+
+| Policy | Push | Falls, no reaction | Arm gives way | Step | Both | Arm movement, no reaction -> both |
+|---|---|---|---|---|---|---|
+| wave | 10 N | 8/200 | 7/200 | 4/200 | 4/200 | 5.0 -> 7.0 deg |
+| wave | 20 N | 116/200 | 116/200 | 86/200 | 87/200 | 7.8 -> 12.1 deg |
+| wave | 30 N | 162/200 | 163/200 | 145/200 | 143/200 | 10.0 -> 16.1 deg |
+| half-squat | 20 N | 0/200 | 0/200 | 0/200 | 0/200 | 11.9 -> 16.2 deg |
+| half-squat | 30 N | 4/200 | 14/200 | 3/200 | 10/200 | 14.2 -> 21.8 deg |
+
+- With no push, nothing changes: 0/200 falls in every case.
+- **Stepping helps the wave policy.** Letting the arm give way makes contact softer but does not prevent falls, and at 30 N it makes the half-squat policy fall more.
+- Walking *with* the push was also tried on the tuning seeds and caused more falls.
+- The wave policy still falls often at 20 N and above.
 
 ### Compute time
 
@@ -103,11 +121,13 @@ cmake -B build && cmake --build build
 
 for p in wave half_squat carry_box; do ./build/g1_experiments g1_walk.mjb policies/$p.bin guard > results/guard_$p.csv; done
 ./build/g1_experiments g1_walk.mjb policies/wave.bin force > results/force.csv
+./build/g1_experiments g1_walk.mjb policies/wave.bin compliance > results/compliance.csv
+./build/g1_experiments g1_walk.mjb policies/half_squat.bin compliance > results/compliance_half_squat.csv
 ./build/g1_experiments g1_walk.mjb policies/wave.bin timing > results/timing.csv
 python3 scripts/summarise.py
 ```
 
-The tests check that the C++ and Rust guards agree on 200,000 random inputs, that commands respect the torque limit, that the force estimate recovers a known push, that the C++ policy matches Brax to within 1e-4, and that the policy network and estimator allocate no memory while running.
+The tests check that the C++ and Rust guards agree on 200,000 random inputs, that commands respect the torque limit, that the force estimate recovers a known push, that the push reactions go in the right direction, that the C++ policy matches Brax to within 1e-4, and that the policy network and estimator allocate no memory while running.
 
 `scripts/export_policy.py` converts a Brax checkpoint. It also needs `brax` and `orbax-checkpoint`.
 
@@ -120,7 +140,7 @@ The tests check that the C++ and Rust guards agree on 200,000 random inputs, tha
 ## Next
 
 1. Fix the `frozen` and `noise` cases, for example with separate limits for legs and arms.
-2. Use the force estimate in the controller so the robot gives way to a push.
+2. Train a policy that receives the force estimate as an input, instead of adding the reaction afterwards.
 3. Test on real hardware.
 
 ## Credits

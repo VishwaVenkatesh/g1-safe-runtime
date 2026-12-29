@@ -1,10 +1,11 @@
 // Experiments with a trained walking policy. Prints CSV to stdout.
-//   g1_experiments <model.mjb> <policy.bin> guard|force|timing|record [rate_limit] [first_seed]
+//   g1_experiments <model.mjb> <policy.bin> guard|force|compliance|timing|record [rate_limit] [first_seed]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include "g1rt/compliance.h"
 #include "g1rt/guard.h"
 #include "g1rt/observer.h"
 #include "g1rt/policy.h"
@@ -167,6 +168,63 @@ static void force_experiment(const mjModel* m, mjData* d, WalkingPolicy& policy)
       }
 }
 
+// ---------------------------------------------------------------- compliance experiment
+// Same pushes with and without the two reactions. The guard is active in all runs.
+static void compliance_experiment(const mjModel* m, mjData* d, WalkingPolicy& policy, double rate, unsigned first) {
+  std::puts("push_N,arm_gain,step_gain,seed,fell,arm_motion_deg,distance_m");
+  const int hand = mj_name2id(m, mjOBJ_BODY, "right_wrist_yaw_link");
+  const G1GuardConfig c = make_config(m, rate);
+  const float wanted[2] = {policy.command[0], policy.command[1]};
+  const std::pair<double, double> modes[] = {{0, 0}, {2, 0}, {0, 0.04}, {2, 0.04}};
+  for (double push : {0.0, 10.0, 20.0, 30.0})
+    for (auto [gain, step_gain] : modes)
+      for (unsigned seed = first; seed < first + 200; ++seed) {
+        std::mt19937 rng(seed), push_rng(seed + 200000);
+        std::normal_distribution<double> gauss(0, 1);
+        double dir[3] = {gauss(push_rng), gauss(push_rng), gauss(push_rng)};
+        mju_normalize3(dir);
+        start(m, d, policy, rng);
+        MomentumObserver obs(m, 30.0, hand, kPalm, kRightArmDof, kArmDofs);
+        ArmCompliance soft(gain, m->opt.timestep);
+        StepAgainstPush stepping(step_gain, m->opt.timestep);
+        G1GuardState s{};
+        double target[G1_MAX_JOINTS], command[G1_MAX_JOINTS], before[4] = {0, 0, 0, 0}, moved = 0;
+        std::vector<double> qpos(m->nq), qvel(m->nv);
+        bool fell = false;
+        const int arm = kRightArmDof - 6;
+        for (int k = 0; k < int(8.0 / m->opt.timestep) && !fell; ++k) {
+          stepping.update(obs.force(), d->xmat + 9);
+          if (k % kPolicyEvery == 0) {
+            stepping.command(wanted, policy.command);
+            policy.observe(m, d, &rng);
+            policy.act(target);
+          }
+          std::memcpy(command, target, m->nu * sizeof(double));
+          soft.apply(&obs.residual()[kRightArmDof], &c.kp[arm], mju_norm3(obs.force()), command + arm);
+          g1_guard_step_cpp(&c, &s, command, d->qpos + 7, d->qvel + 6, 0.0, tilt_of(d), d->ctrl);
+          mju_zero(d->qfrc_applied, m->nv);
+          if (d->time >= 4.0 && d->time < 5.0) {
+            double f[3], p[3];
+            const double zero[3] = {0, 0, 0};
+            mju_scl3(f, dir, push);
+            mju_mulMatVec3(p, d->xmat + 9 * hand, kPalm);
+            mju_addTo3(p, d->xpos + 3 * hand);
+            mj_applyFT(m, d, f, zero, p, hand, d->qfrc_applied);
+            for (int i = 0; i < 4; ++i) moved = std::max(moved, std::fabs(d->qpos[7 + arm + i] - before[i]));
+          } else if (d->time < 4.0) {
+            for (int i = 0; i < 4; ++i) before[i] = d->qpos[7 + arm + i];
+          }
+          mju_copy(qpos.data(), d->qpos, m->nq);
+          mju_copy(qvel.data(), d->qvel, m->nv);
+          mj_step(m, d);
+          obs.update(qpos.data(), qvel.data(), d->qfrc_actuator);
+          fell = fallen(d);
+        }
+        std::printf("%.0f,%.0f,%.2f,%u,%d,%.2f,%.3f\n", push, gain, step_gain, seed, fell, moved * 180 / mjPI, std::hypot(d->qpos[0], d->qpos[1]));
+      }
+  std::copy(wanted, wanted + 2, policy.command);
+}
+
 // ---------------------------------------------------------------- timing experiment
 static void timing_experiment(const mjModel* m, mjData* d, WalkingPolicy& policy, double rate) {
   std::puts("guard,p50_us,p99_us,p999_us,max_us,over_2ms,cycles");
@@ -224,7 +282,7 @@ static void record(const mjModel* m, mjData* d, WalkingPolicy& policy, double ra
 
 int main(int argc, char** argv) try {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <model.mjb> <policy.bin> guard|force|timing|record [rate_limit] [first_seed]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <model.mjb> <policy.bin> guard|force|compliance|timing|record [rate_limit] [first_seed]\n", argv[0]);
     return 2;
   }
   mjModel* m = mj_loadModel(argv[1], nullptr);
@@ -236,6 +294,7 @@ int main(int argc, char** argv) try {
   const unsigned first = argc > 5 ? unsigned(std::stoul(argv[5])) : 0;
   if (mode == "guard") guard_experiment(m, d, policy, rate, first);
   else if (mode == "force") force_experiment(m, d, policy);
+  else if (mode == "compliance") compliance_experiment(m, d, policy, rate, first);
   else if (mode == "timing") timing_experiment(m, d, policy, rate);
   else if (mode == "record") record(m, d, policy, rate, first);
   else throw std::runtime_error("unknown experiment: " + mode);
