@@ -1,0 +1,7 @@
+build/
+rust/target/
+*.mjb
+playground/
+playground-*.whl
+mujoco_menagerie/
+__pycache__/
