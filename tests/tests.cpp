@@ -1,6 +1,7 @@
 // 1) C++ and Rust guards agree  2) guard output is always safe
 // 3) observer recovers a known force  4) policy and estimator do not allocate memory
 // 5) the C++ policy gives the same actions as Brax  6) push reactions go the right way
+// 7) the base estimator finds a known tilt and stays still when the robot does
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <random>
 #include <vector>
 #include "g1rt/compliance.h"
+#include "g1rt/estimator.h"
 #include "g1rt/guard.h"
 #include "g1rt/observer.h"
 #include "g1rt/policy.h"
@@ -139,10 +141,34 @@ static int test_push_reactions() {
   return 0;
 }
 
+static int test_estimator(const char* path) {
+  mjModel* m = mj_loadModel(path, nullptr);
+  CHECK(m);
+  const int key = mj_name2id(m, mjOBJ_KEY, "knees_bent");
+  g1rt::Sensors s{};
+  s.q.assign(m->key_qpos + key * m->nq + 7, m->key_qpos + (key + 1) * m->nq);
+  s.qd.assign(m->nu, 0.0);
+  const double tilt = 0.1;  // leaning forward by 0.1 rad, with a gyro offset
+  s.accel[0] = -9.81 * std::sin(tilt);
+  s.accel[2] = 9.81 * std::cos(tilt);
+  s.gyro[1] = 0.02;
+  g1rt::BaseEstimator est(m);
+  est.reset(s);
+  const long before = g_allocs;
+  for (int k = 0; k < 5000; ++k) est.update(s);
+  CHECK(g_allocs == before);
+  const mjData* b = est.belief();
+  CHECK(std::fabs(std::acos(b->xmat[17]) - tilt) < 1e-3);
+  CHECK(b->xmat[11] > 0);  // pelvis z-axis points forward: leaning forward, not backward
+  CHECK(mju_norm3(b->qvel) < 1e-3);
+  mj_deleteModel(m);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) { std::puts("usage: g1_tests <model.mjb> [policy_without_extension ...]"); return 2; }
   if (test_parity_and_safety() || test_push_reactions()) return 1;
-  if (test_observer(argv[1])) return 1;
+  if (test_observer(argv[1]) || test_estimator(argv[1])) return 1;
   for (int i = 2; i < argc; ++i) if (test_policy(argv[i])) return 1;
   std::puts("all tests passed");
 }

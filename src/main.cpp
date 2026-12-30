@@ -1,11 +1,12 @@
 // Experiments with a trained walking policy. Prints CSV to stdout.
-//   g1_experiments <model.mjb> <policy.bin> guard|force|compliance|timing|record [rate_limit] [first_seed]
+//   g1_experiments <model.mjb> <policy.bin> guard|force|compliance|sensors|timing|record [rate_limit] [first_seed]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include "g1rt/compliance.h"
+#include "g1rt/estimator.h"
 #include "g1rt/guard.h"
 #include "g1rt/observer.h"
 #include "g1rt/policy.h"
@@ -225,6 +226,99 @@ static void compliance_experiment(const mjModel* m, mjData* d, WalkingPolicy& po
   std::copy(wanted, wanted + 2, policy.command);
 }
 
+// ---------------------------------------------------------------- sensors experiment
+// The full stack (policy, force estimate, push reaction, guard) with the simulator's perfect state,
+// and with only noisy sensors plus the base estimator.
+static void sensors_experiment(const mjModel* m, mjData* d, WalkingPolicy& policy, double rate, unsigned first) {
+  std::puts("test,state,seed,fell,velocity_error_mps,tilt_error_deg,distance_m");
+  const int hand = mj_name2id(m, mjOBJ_BODY, "right_wrist_yaw_link");
+  const int gyro = m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, "gyro_pelvis")];
+  const int accel = m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, "accelerometer_pelvis")];
+  const int linvel = m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, "local_linvel_pelvis")];
+  const G1GuardConfig c = make_config(m, rate);
+  const int n = m->nu, arm = kRightArmDof - 6;
+  const float wanted[2] = {policy.command[0], policy.command[1]};
+  for (const std::string test : {"walk", "spike", "push_20N"})
+    for (const std::string state : {"perfect", "estimated"})
+      for (unsigned seed = first; seed < first + 200; ++seed) {
+        const bool real = state == "estimated";
+        std::mt19937 rng(seed), fault_rng(seed + 100000), noise(seed + 300000);
+        std::uniform_real_distribution<double> u(0, 1);
+        std::normal_distribution<double> gauss(0, 1);
+        double dir[3] = {gauss(fault_rng), gauss(fault_rng), gauss(fault_rng)}, gyro_bias[3], accel_bias[3];
+        mju_normalize3(dir);
+        for (int i = 0; i < 3; ++i) { gyro_bias[i] = 0.01 * gauss(noise); accel_bias[i] = 0.05 * gauss(noise); }
+        start(m, d, policy, rng);
+        Sensors s;
+        s.q.resize(n);
+        s.qd.resize(n);
+        auto measure = [&] {
+          for (int i = 0; i < 3; ++i) {
+            s.gyro[i] = d->sensordata[gyro + i] + gyro_bias[i] + 0.02 * gauss(noise);
+            s.accel[i] = d->sensordata[accel + i] + accel_bias[i] + 0.1 * gauss(noise);
+          }
+          for (int i = 0; i < n; ++i) {
+            s.q[i] = d->qpos[7 + i] + 0.002 * gauss(noise);
+            s.qd[i] = d->qvel[6 + i] + 0.1 * gauss(noise);
+          }
+        };
+        BaseEstimator estimator(m);
+        // One second of standing still: the average of 500 noisy readings.
+        for (int i = 0; i < 3; ++i) {
+          s.gyro[i] = gyro_bias[i] + 0.02 * gauss(noise) / std::sqrt(500.0);
+          s.accel[i] = (i == 2 ? 9.81 : 0.0) + accel_bias[i] + 0.1 * gauss(noise) / std::sqrt(500.0);
+        }
+        for (int i = 0; i < n; ++i) { s.q[i] = d->qpos[7 + i]; s.qd[i] = 0; }
+        estimator.reset(s);
+        MomentumObserver obs(m, 30.0, hand, kPalm, kRightArmDof, kArmDofs);
+        ArmCompliance soft(2.0, m->opt.timestep);
+        StepAgainstPush stepping(0.04, m->opt.timestep);
+        G1GuardState g{};
+        double target[G1_MAX_JOINTS], command[G1_MAX_JOINTS], v_err = 0, tilt_err = 0;
+        std::vector<double> tau(m->nv);
+        long count = 0;
+        bool fell = false;
+        for (int k = 0; k < int(10.0 / m->opt.timestep) && !fell; ++k) {
+          const mjData* b = real ? estimator.belief() : d;  // what the controller gets to see
+          stepping.update(obs.force(), b->xmat + 9);
+          if (k % kPolicyEvery == 0) {
+            stepping.command(wanted, policy.command);
+            policy.observe(m, b, real ? nullptr : &rng);
+            policy.act(target);
+            if (test == "spike" && d->time > 2.0 && d->time < 8.0 && (k / kPolicyEvery) % 25 == 0)
+              for (int i = 0; i < n; ++i) target[i] = c.q_min[i] + u(fault_rng) * (c.q_max[i] - c.q_min[i]);
+          }
+          std::memcpy(command, target, n * sizeof(double));
+          soft.apply(&obs.residual()[kRightArmDof], &c.kp[arm], mju_norm3(obs.force()), command + arm);
+          g1_guard_step_cpp(&c, &g, command, b->qpos + 7, b->qvel + 6, 0.0, tilt_of(b), d->ctrl);
+          mju_zero(d->qfrc_applied, m->nv);
+          if (test == "push_20N" && d->time >= 4.0 && d->time < 5.0) {
+            double f[3], p[3];
+            const double zero[3] = {0, 0, 0};
+            mju_scl3(f, dir, 20.0);
+            mju_mulMatVec3(p, d->xmat + 9 * hand, kPalm);
+            mju_addTo3(p, d->xpos + 3 * hand);
+            mj_applyFT(m, d, f, zero, p, hand, d->qfrc_applied);
+          }
+          mj_step(m, d);
+          for (int i = 0; i < m->nv; ++i) tau[i] = d->qfrc_actuator[i] + (real && i >= 6 ? 0.1 * gauss(noise) : 0.0);
+          if (real) { measure(); estimator.update(s); }
+          obs.update(b->qpos, b->qvel, tau.data());
+          fell = fallen(d);
+          if (real && !fell) {
+            double e[3];
+            mju_sub3(e, b->sensordata + linvel, d->sensordata + linvel);
+            v_err += mju_dot3(e, e);
+            tilt_err += std::acos(std::clamp(b->xmat[15] * d->xmat[15] + b->xmat[16] * d->xmat[16] + b->xmat[17] * d->xmat[17], -1.0, 1.0));
+            ++count;
+          }
+        }
+        std::printf("%s,%s,%u,%d,%.4f,%.3f,%.3f\n", test.c_str(), state.c_str(), seed, fell, count ? std::sqrt(v_err / count) : 0.0,
+                    count ? tilt_err / count * 180 / mjPI : 0.0, std::hypot(d->qpos[0], d->qpos[1]));
+      }
+  std::copy(wanted, wanted + 2, policy.command);
+}
+
 // ---------------------------------------------------------------- timing experiment
 static void timing_experiment(const mjModel* m, mjData* d, WalkingPolicy& policy, double rate) {
   std::puts("guard,p50_us,p99_us,p999_us,max_us,over_2ms,cycles");
@@ -235,13 +329,31 @@ static void timing_experiment(const mjModel* m, mjData* d, WalkingPolicy& policy
     G1GuardState s{};
     MomentumObserver obs(m, 30.0, mj_name2id(m, mjOBJ_BODY, "right_wrist_yaw_link"), kPalm, kRightArmDof, kArmDofs);
     double target[G1_MAX_JOINTS];
+    Sensors sensors{};
+    sensors.q.resize(m->nu);
+    sensors.qd.resize(m->nu);
+    sensors.accel[2] = 9.81;
+    BaseEstimator estimator(m);
+    const int gyro = m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, "gyro_pelvis")];
+    const int accel = m->sensor_adr[mj_name2id(m, mjOBJ_SENSOR, "accelerometer_pelvis")];
+    auto measure = [&] {
+      mju_copy3(sensors.gyro, d->sensordata + gyro);
+      mju_copy3(sensors.accel, d->sensordata + accel);
+      std::copy(d->qpos + 7, d->qpos + 7 + m->nu, sensors.q.begin());
+      std::copy(d->qvel + 6, d->qvel + 6 + m->nu, sensors.qd.begin());
+    };
+    std::copy(d->qpos + 7, d->qpos + 7 + m->nu, sensors.q.begin());
+    estimator.reset(sensors);
     std::vector<double> us(50000);
     for (size_t k = 0; k < us.size(); ++k) {
-      if (fallen(d)) { start(m, d, policy, rng); s = G1GuardState{}; obs.reset(); }
+      if (fallen(d)) throw std::runtime_error("the robot fell during the timing run");
+      if (k > 0) measure();
       const auto t0 = std::chrono::steady_clock::now();
-      if (k % kPolicyEvery == 0) { policy.observe(m, d, nullptr); policy.act(target); }
-      obs.update(d->qpos, d->qvel, d->qfrc_actuator);
-      step(&c, &s, target, d->qpos + 7, d->qvel + 6, 0.0, tilt_of(d), d->ctrl);
+      if (k > 0) estimator.update(sensors);
+      const mjData* b = estimator.belief();
+      if (k % kPolicyEvery == 0) { policy.observe(m, b, nullptr); policy.act(target); }
+      obs.update(b->qpos, b->qvel, d->qfrc_actuator);
+      step(&c, &s, target, b->qpos + 7, b->qvel + 6, 0.0, tilt_of(b), d->ctrl);
       us[k] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
       mj_step(m, d);  // the simulator is not part of the control cost
     }
@@ -282,7 +394,7 @@ static void record(const mjModel* m, mjData* d, WalkingPolicy& policy, double ra
 
 int main(int argc, char** argv) try {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <model.mjb> <policy.bin> guard|force|compliance|timing|record [rate_limit] [first_seed]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <model.mjb> <policy.bin> guard|force|compliance|sensors|timing|record [rate_limit] [first_seed]\n", argv[0]);
     return 2;
   }
   mjModel* m = mj_loadModel(argv[1], nullptr);
@@ -295,6 +407,7 @@ int main(int argc, char** argv) try {
   if (mode == "guard") guard_experiment(m, d, policy, rate, first);
   else if (mode == "force") force_experiment(m, d, policy);
   else if (mode == "compliance") compliance_experiment(m, d, policy, rate, first);
+  else if (mode == "sensors") sensors_experiment(m, d, policy, rate, first);
   else if (mode == "timing") timing_experiment(m, d, policy, rate);
   else if (mode == "record") record(m, d, policy, rate, first);
   else throw std::runtime_error("unknown experiment: " + mode);

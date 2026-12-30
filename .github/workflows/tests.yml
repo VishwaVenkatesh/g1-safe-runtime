@@ -1,0 +1,27 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MuJoCo and get the G1 model
+        run: |
+          pip install mujoco==4.2.0 numpy
+          pip download --no-deps playground==0.2.0
+          unzip -q playground-0.2.0-*.whl -d playground
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie
+          git -C mujoco_menagerie sparse-checkout set unitree_g1
+          python scripts/export_model.py playground/mujoco_playground mujoco_menagerie g1_walk.mjb
+      - name: Build
+        run: cmake -B build && cmake --build build
+      - name: C++ tests
+        run: ./build/g1_tests g1_walk.mjb policies/wave policies/half_squat policies/carry_box
+      - name: Rust tests
+        run: cd rust && cargo test

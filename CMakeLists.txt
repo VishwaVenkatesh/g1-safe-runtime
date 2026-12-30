@@ -23,7 +23,7 @@ add_custom_command(OUTPUT ${RUST_LIB}
   DEPENDS ${CMAKE_SOURCE_DIR}/rust/src/lib.rs ${CMAKE_SOURCE_DIR}/rust/Cargo.toml)
 add_custom_target(rust_guard DEPENDS ${RUST_LIB})
 
-add_library(g1rt STATIC src/guard.cpp src/observer.cpp src/policy.cpp)
+add_library(g1rt STATIC src/guard.cpp src/observer.cpp src/policy.cpp src/estimator.cpp)
 target_include_directories(g1rt PUBLIC include ${MUJOCO_DIR}/include)
 target_compile_options(g1rt PRIVATE -Wall -Wextra -ffp-contract=off)
 set_source_files_properties(src/policy.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-march=native")

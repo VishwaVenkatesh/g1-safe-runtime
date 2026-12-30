@@ -1,7 +1,10 @@
 # g1-safe-runtime
 
-Runs a trained walking policy for the Unitree G1 in C++, with three layers around it:
+[![tests](https://github.com/VishwaVenkatesh/g1-safe-runtime/actions/workflows/tests.yml/badge.svg)](https://github.com/VishwaVenkatesh/g1-safe-runtime/actions/workflows/tests.yml)
 
+Runs a trained walking policy for the Unitree G1 in C++, with four layers around it:
+
+- **State estimate:** works out tilt and walking speed from the gyroscope, accelerometer and joint encoders.
 - **Safety guard:** checks every joint command before it reaches the motors. Written in C++ and Rust behind one C interface.
 - **Force estimate:** works out how hard something pushes on the hand from joint torques, with no force sensor.
 - **Push reaction:** uses that estimate to let the arm give way and to walk against the push.
@@ -11,12 +14,29 @@ Runs a trained walking policy for the Unitree G1 in C++, with three layers aroun
 **Status: simulation only (MuJoCo).** The policies come from my [Nemotron Reward Engineer](https://github.com/VishwaVenkatesh/nemotron-reward-engineer) project and were fine-tuned from my MSc thesis policy.
 
 ```
-policy (50 Hz) -> guard (500 Hz) -> joint position targets -> G1 in MuJoCo
-                                                                 |
-                     hand force estimate (500 Hz) <- q, qd, torque
+IMU + joint encoders -> state estimate -> policy (50 Hz) -> push reaction -> guard (500 Hz) -> G1 in MuJoCo
+                              |                                  ^                              |
+                              +-------> hand force estimate -----+<------- joint torques -------+
 ```
 
 ## Results
+
+### Whole stack on noisy sensors
+
+The controller sees no true base state from the simulator, only a noisy IMU, joint encoders and joint torques. 10 s walks, 200 random seeds per cell. All layers are on.
+
+| Policy | Test | Falls, perfect state | Falls, sensors only | Speed error (RMS) | Tilt error (mean) |
+|---|---|---|---|---|---|
+| wave | walk | 0/200 | **0/200** | 0.05 m/s | 0.5 deg |
+| wave | command spikes | 0/200 | **0/200** | 0.06 m/s | 0.6 deg |
+| wave | 20 N push on the hand | 86/200 | 74/200 | 0.07 m/s | 0.5 deg |
+| half-squat | walk | 0/200 | **0/200** | 0.05 m/s | 0.5 deg |
+| half-squat | command spikes | 6/200 | 1/200 | 0.05 m/s | 0.5 deg |
+| half-squat | 20 N push on the hand | 0/200 | 0/200 | 0.05 m/s | 0.5 deg |
+
+How it works: the gyro gives fast tilt changes and the accelerometer slowly corrects them. The accelerometer also predicts speed, and the standing foot corrects it: a foot on the ground does not move, so the body must be moving relative to it. The gyro offset is measured while the robot stands still for one second.
+
+Assumed sensor noise (standard deviation): gyro 0.02 rad/s plus a fixed offset of 0.01, accelerometer 0.1 m/s² plus 0.05, joint position 0.002 rad, joint velocity 0.1 rad/s, joint torque 0.1 Nm. Settings were tuned on the wave policy with different seeds. With perfect state, the policy still gets the noise it was trained with, so the two columns are not a strict like-for-like comparison.
 
 ### Guard: falls when bad commands are injected
 
@@ -100,10 +120,10 @@ The policy itself is unchanged. `arm gives way` lowers the effective stiffness o
 ### Compute time
 
     guard,p50_us,p99_us,p999_us,max_us,over_2ms,cycles
-    cpp,5.4,50.8,80.2,279.0,0,50000
-    rust,5.5,50.1,74.5,157.0,0,50000
+    cpp,8.0,38.4,63.7,214.4,0,50000
+    rust,8.0,52.2,87.1,797.5,0,50000
 
-Policy, force estimate and guard together, in microseconds, on a 2-core cloud machine. The control period is 2000 microseconds. This is compute time on a normal Linux system, not a hard real-time guarantee.
+State estimate, policy, force estimate and guard together, in microseconds, on a 2-core cloud machine running normal Linux. The control period is 2000 microseconds.
 
 ## Build and run
 
@@ -123,25 +143,15 @@ for p in wave half_squat carry_box; do ./build/g1_experiments g1_walk.mjb polici
 ./build/g1_experiments g1_walk.mjb policies/wave.bin force > results/force.csv
 ./build/g1_experiments g1_walk.mjb policies/wave.bin compliance > results/compliance.csv
 ./build/g1_experiments g1_walk.mjb policies/half_squat.bin compliance > results/compliance_half_squat.csv
+./build/g1_experiments g1_walk.mjb policies/wave.bin sensors > results/sensors.csv
+./build/g1_experiments g1_walk.mjb policies/half_squat.bin sensors > results/sensors_half_squat.csv
 ./build/g1_experiments g1_walk.mjb policies/wave.bin timing > results/timing.csv
 python3 scripts/summarise.py
 ```
 
-The tests check that the C++ and Rust guards agree on 200,000 random inputs, that commands respect the torque limit, that the force estimate recovers a known push, that the push reactions go in the right direction, that the C++ policy matches Brax to within 1e-4, and that the policy network and estimator allocate no memory while running.
+The tests check that the C++ and Rust guards agree on 200,000 random inputs, that commands respect the torque limit, that the force estimate recovers a known push, that the push reactions go in the right direction, that the state estimate finds a known tilt, that the C++ policy matches Brax to within 1e-4, and that the policy network and both estimators allocate no memory while running.
 
 `scripts/export_policy.py` converts a Brax checkpoint. It also needs `brax` and `orbax-checkpoint`.
-
-## Limitations
-
-- The policy and the force estimator use the simulator's base velocity. A real robot needs a state estimator for this.
-- Torques come from the simulator. Real torque readings will be noisier.
-- The guard uses fixed limits. It is not a control barrier function and gives no stability guarantee.
-
-## Next
-
-1. Fix the `frozen` and `noise` cases, for example with separate limits for legs and arms.
-2. Train a policy that receives the force estimate as an input, instead of adding the reaction afterwards.
-3. Test on real hardware.
 
 ## Credits
 
